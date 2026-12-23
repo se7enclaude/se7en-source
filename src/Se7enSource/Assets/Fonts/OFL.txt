@@ -1,7 +1,7 @@
 Polices de l'interface, sous licence SIL Open Font License 1.1 :
-- Michroma (titres) : Copyright 2011 The Michroma Project Authors
-- Outfit (texte) : Copyright 2021 The Outfit Project Authors
-- IBM Plex Mono (valeurs) : Copyright 2017 IBM Corp., Reserved Font Name "Plex"
+- Anton (titres) : Copyright 2020 The Anton Project Authors (https://github.com/googlefonts/AntonFont)
+- Manrope (texte, graisses 500, 700 et 800 tirées de la police variable) : Copyright 2018 The Manrope Project Authors (https://github.com/sharanda/manrope)
+- Michroma (seulement pour dessiner l'icône, tools/make_icon.py) : Copyright 2011 The Michroma Project Authors
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

@@ -37,33 +37,54 @@ public sealed class DiagnosticWindow : Window
         _end = end;
         _changed = changed;
         Title = "se7en Source · Diagnostic";
-        Width = 760;
-        Height = 760;
+        Width = 800;
+        Height = 780;
+        MinWidth = 620;
+        MinHeight = 480;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
-        Background = Res<Brush>("WindowBrush");
         FontFamily = Res<FontFamily>("FontSans");
-        UseLayoutRounding = true;
+        Chrome.Apply(this, caption: 68);
 
-        var root = new DockPanel { Margin = new Thickness(24, 20, 24, 20) };
+        var root = new Grid();
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(68) });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        var backdrop = Chrome.Backdrop();
+        Grid.SetRowSpan(backdrop, 4);
+        root.Children.Add(backdrop);
 
-        var head = new StackPanel { Margin = new Thickness(0, 0, 0, 14) };
-        head.Children.Add(new TextBlock { Text = "DIAGNOSTIC", Style = Res<Style>("TitleText") });
+        // barre : marque, fermer
+        var bar = new DockPanel { Margin = new Thickness(28, 0, 16, 0) };
+        var close = new Button { Style = Res<Style>("ChromeButton"), Content = "\uE8BB", ToolTip = "Fermer (Échap)" };
+        close.Click += (_, _) => Close();
+        DockPanel.SetDock(close, Dock.Right);
+        bar.Children.Add(close);
+        bar.Children.Add(Chrome.Brand("SOURCE"));
+        root.Children.Add(bar);
+
+        var head = new StackPanel { Margin = new Thickness(28, 4, 28, 14) };
+        var kicker = new StackPanel { Orientation = Orientation.Horizontal };
+        kicker.Children.Add(new Border { Width = 22, Height = 2, CornerRadius = new CornerRadius(1), Background = Res<Brush>("AccBrush"), Effect = Res<System.Windows.Media.Effects.Effect>("AccGlowSmall"), Margin = new Thickness(0, 0, 10, 0) });
+        kicker.Children.Add(new TextBlock { Text = Fx.Spaced("Dépannage"), Style = Res<Style>("KickerText") });
+        head.Children.Add(kicker);
+        head.Children.Add(new TextBlock { Text = "DIAGNOSTIC", Style = Res<Style>("TitleText"), FontSize = 44, Margin = new Thickness(0, 6, 0, 8), HorizontalAlignment = HorizontalAlignment.Left });
         head.Children.Add(Body("Pour comprendre pourquoi une console (ou un autre appareil) n'est pas trouvée. Lis la conclusion en bas " +
-                               "de chaque test ; « Copier le rapport » donne tout le détail à envoyer.", 13));
-        DockPanel.SetDock(head, Dock.Top);
+                               "de chaque test ; « Copier le rapport » donne tout le détail à envoyer.", 13.5));
+        Grid.SetRow(head, 1);
         root.Children.Add(head);
 
-        // bas : écran testé, tests, rapport
-        var bar = new WrapPanel { Margin = new Thickness(0, 14, 0, 0) };
-        // écran à tester : un bouton par écran qui répond (celui choisi est inversé, comme une entrée affichée)
+        var scroll = new ScrollViewer { Content = _body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false, Padding = new Thickness(0, 0, 4, 0) };
+        _body.Margin = new Thickness(28, 0, 24, 8);
+        Grid.SetRow(scroll, 2);
+        root.Children.Add(scroll);
+
+        // bas : écran testé (groupe d'onglets), tests, rapport
+        var bottom = new StackPanel { Margin = new Thickness(28, 14, 28, 16) };
         _selected = monitors.FirstOrDefault(x => x.Responds);
         foreach (var m in monitors.Where(x => x.Responds))
         {
-            var b = new Button
-            {
-                Style = Res<Style>("TileButton"), Content = new TextBlock { Text = m.Title, FontFamily = Res<FontFamily>("FontMedium"), FontSize = 13 },
-                Height = 44, Margin = new Thickness(0, 0, 8, 8), Tag = m == _selected ? "on" : null,
-            };
+            var b = new Button { Style = Res<Style>("TabButton"), Content = m.Title, Tag = m == _selected ? "on" : null, Margin = new Thickness(0, 0, 4, 0) };
             b.Click += (_, _) =>
             {
                 if (_running) return;
@@ -73,42 +94,40 @@ public sealed class DiagnosticWindow : Window
             };
             _screens.Children.Add(b);
         }
-        var pick = new StackPanel();
-        pick.Children.Add(new TextBlock { Text = "ÉCRAN À TESTER", Style = Res<Style>("LabelText"), Margin = new Thickness(2, 0, 0, 8) });
-        pick.Children.Add(_screens);
-        bar.Children.Add(pick);
-        bar.Children.Add(new Border { Width = 1 });
-        _manualButton = Ghost("Test avec les boutons de l'écran (60 s)", async () => await ManualTest());
-        _autoButton = Ghost("Tester chaque prise", async () => await AutoTest());
+        var pick = new DockPanel { Margin = new Thickness(0, 0, 0, 12) };
+        pick.Children.Add(new TextBlock { Text = Fx.Spaced("Écran à tester"), Style = Res<Style>("KickerText"), Margin = new Thickness(0, 0, 14, 0) });
+        pick.Children.Add(new Border
+        {
+            Child = _screens, Padding = new Thickness(4), CornerRadius = new CornerRadius(14), HorizontalAlignment = HorizontalAlignment.Left,
+            Background = new SolidColorBrush(Color.FromArgb(0x08, 0xFF, 0xFF, 0xFF)), BorderBrush = Res<Brush>("LineBrush"), BorderThickness = new Thickness(1),
+        });
+        bottom.Children.Add(pick);
+        _autoButton = Key("Tester chaque prise", "\uE768", async () => await AutoTest(), primary: true);
+        _manualButton = Key("Test avec les boutons de l'écran (60 s)", "\uE7F4", async () => await ManualTest());
         var actions = new WrapPanel();
-        actions.Children.Add(_manualButton);
         actions.Children.Add(_autoButton);
-        actions.Children.Add(Ghost("Copier le rapport", () =>
+        actions.Children.Add(_manualButton);
+        actions.Children.Add(Key("Copier le rapport", "\uE8C8", () =>
         {
             try { Clipboard.SetText(_report.ToString()); Status("Rapport copié : colle-le dans un message (Ctrl+V)."); }
             catch (Exception) { Status("Impossible de copier : réessaie."); }
             return Task.CompletedTask;
-        }));
-        _status = new TextBlock { Style = Res<Style>("BodyText"), FontSize = 13, Foreground = Res<Brush>("TextPrimaryBrush"), Margin = new Thickness(2, 6, 0, 0) };
-        var bottom = new StackPanel();
-        bottom.Children.Add(bar);
+        }, ghost: true));
         bottom.Children.Add(actions);
+        _status = new TextBlock { Style = Res<Style>("BodyText"), FontSize = 13, Foreground = Res<Brush>("TextBrush"), Margin = new Thickness(2, 4, 0, 0) };
         bottom.Children.Add(_status);
-        DockPanel.SetDock(bottom, Dock.Bottom);
-        root.Children.Add(bottom);
+        var foot = new Border { BorderBrush = Res<Brush>("LineBrush"), BorderThickness = new Thickness(0, 1, 0, 0), Background = new SolidColorBrush(Color.FromArgb(0x66, 0, 0, 0)), Child = bottom };
+        Grid.SetRow(foot, 3);
+        root.Children.Add(foot);
 
-        root.Children.Add(new ScrollViewer { Content = _body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
         Content = root;
         if (_selected == null)
         {
             _autoButton.IsEnabled = _manualButton.IsEnabled = false;
         }
         Closing += (_, e) => { if (_running) e.Cancel = true; };
-        SourceInitialized += (_, _) =>
-        {
-            int dark = 1;
-            DwmSetWindowAttribute(new System.Windows.Interop.WindowInteropHelper(this).Handle, 20, ref dark, sizeof(int));
-        };
+        PreviewKeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Escape && !_running) { Close(); e.Handled = true; } };
+        Loaded += (_, _) => { if (_autoButton.IsEnabled) _autoButton.Focus(); };
         CheckScreens();
     }
 
@@ -142,6 +161,17 @@ public sealed class DiagnosticWindow : Window
         card.Children.Add(Body("Rappel : une console n'a qu'une sortie HDMI, elle ne peut être que sur une prise HDMI de l'écran.", 13, dim: true));
     }
 
+    /// <summary>Mode capture : un test fictif et ses deux sortes de conclusion.</summary>
+    internal void CaptureSample()
+    {
+        var card = Card("Test de chaque prise · Écran de gauche");
+        card.Children.Add(Body("HDMI 1 : l'écran y reste → un appareil allumé y envoie une image ✓", 14));
+        card.Children.Add(Body("HDMI 2 : l'écran revient tout seul sur le PC → rien ici", 14));
+        card.Children.Add(Verdict("Trouvé : un appareil envoie une image sur HDMI 1. Je l'ai nommé « Console » (change le nom avec le crayon).", good: true));
+        card.Children.Add(Verdict("L'écran ne répond plus au PC dès qu'il quitte sa prise : impossible de voir où est la console par ce test.", good: false));
+        Status("Rapport copié : colle-le dans un message (Ctrl+V).");
+    }
+
     // ---------------------------------------------------------------- 2. test avec les boutons de l'écran
 
     private async Task ManualTest()
@@ -170,10 +200,9 @@ public sealed class DiagnosticWindow : Window
         int pc = await Task.Run(() => _ddc.ReadRaw(m)) ?? m.Current ?? 0;
         var others = m.Inputs.Where(i => i != pc).ToList();
         if (others.Count == 0) { Status("Cet écran n'annonce pas d'autre prise que celle du PC."); return; }
-        var ok = MessageBox.Show(this, $"{m.Title} va passer environ 8 secondes sur chaque autre prise ({string.Join(", ", others.Select(Inputs.PortName))}), " +
-                                       $"puis revenir sur {Port(pc)}. Il va s'éteindre et se rallumer : c'est normal.\n\nAllume d'abord la console. On y va ?",
-                                 "Tester chaque prise", MessageBoxButton.OKCancel, MessageBoxImage.Question);
-        if (ok != MessageBoxResult.OK) return;
+        if (!ConsoleDialog.Ask(this, $"Diagnostic · {m.Title}", "Tester chaque prise",
+                $"{m.Title} va passer environ 8 secondes sur chaque autre prise ({string.Join(", ", others.Select(Inputs.PortName))}), " +
+                $"puis revenir sur {Port(pc)}. Il va s'éteindre et se rallumer : c'est normal.\n\nAllume d'abord la console.")) return;
         if (!Running(true)) { Status(Busy); return; }
 
         var card = Card($"Test de chaque prise · {m.Title}");
@@ -311,7 +340,7 @@ public sealed class DiagnosticWindow : Window
 
     private Services.Monitor? Selected() => _selected;
 
-    private void Status(string text) => _status.Text = text;
+    private void Status(string text) => _status.Text = Chrome.Fr(text);
 
     // ---------------------------------------------------------------- éléments
 
@@ -320,37 +349,53 @@ public sealed class DiagnosticWindow : Window
         var stack = new StackPanel();
         stack.Children.Add(new TextBlock
         {
-            Text = title.ToUpperInvariant(), Style = Res<Style>("LabelText"), FontSize = 13, Foreground = Res<Brush>("TextPrimaryBrush"),
-            Margin = new Thickness(0, 0, 0, 10),
+            Text = title.ToUpperInvariant(), Style = Res<Style>("TitleText"), FontSize = 22, Margin = new Thickness(0, 0, 0, 12),
+            HorizontalAlignment = HorizontalAlignment.Left,
         });
-        _body.Children.Add(new Border { Style = Res<Style>("Panel"), Margin = new Thickness(0, 0, 0, 12), Child = stack });
+        var card = new Border { Style = Res<Style>("Panel"), Margin = new Thickness(0, 0, 0, 14), Child = stack };
+        _body.Children.Add(card);
+        Fx.Enter(card);
         stack.Loaded += (_, _) => stack.BringIntoView();
         return stack;
     }
 
     private TextBlock Body(string text, double size, bool dim = false) => new()
     {
-        Text = text, Style = Res<Style>("BodyText"), FontSize = size, Margin = new Thickness(0, 0, 0, 8),
-        Foreground = dim ? Res<Brush>("TextTertiaryBrush") : Res<Brush>("TextSecondaryBrush"),
+        Text = Chrome.Fr(text), Style = Res<Style>("BodyText"), FontSize = size, Margin = new Thickness(0, 0, 0, 8),
+        Foreground = dim ? Res<Brush>("Text3Brush") : Res<Brush>("Text2Brush"),
     };
 
-    private Border Verdict(string text, bool good) => new()
+    /// <summary>Conclusion : carte claire, voyant et liseré vert (trouvé) ou orange (à vérifier).</summary>
+    private Border Verdict(string text, bool good)
     {
-        Background = Res<Brush>("RaisedBrush"), CornerRadius = new CornerRadius(12), Padding = new Thickness(14, 12, 14, 12),
-        Margin = new Thickness(0, 6, 0, 0), BorderThickness = new Thickness(1),
-        BorderBrush = good ? Res<Brush>("GreenBrush") : Res<Brush>("AmberBrush"),
-        Child = new TextBlock { Text = text, Style = Res<Style>("BodyText"), FontSize = 14, Foreground = Res<Brush>("TextPrimaryBrush") },
-    };
+        var color = Res<SolidColorBrush>(good ? "OkBrush" : "WarnBrush");
+        var dock = new DockPanel();
+        var led = Chrome.Led(color, 9, glow: true, margin: new Thickness(0, 6, 14, 0));
+        led.VerticalAlignment = VerticalAlignment.Top;
+        DockPanel.SetDock(led, Dock.Left);
+        dock.Children.Add(led);
+        var inner = new StackPanel();
+        inner.Children.Add(new TextBlock { Text = Fx.Spaced(good ? "Conclusion · trouvé" : "Conclusion"), Style = Res<Style>("KickerText"), Foreground = color, Margin = new Thickness(0, 2, 0, 6) });
+        inner.Children.Add(new TextBlock { Text = Chrome.Fr(text), Style = Res<Style>("BodyText"), FontSize = 14, Foreground = Res<Brush>("TextBrush") });
+        dock.Children.Add(inner);
+        return new Border
+        {
+            Background = new SolidColorBrush(Color.FromArgb(0x14, color.Color.R, color.Color.G, color.Color.B)), CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(16, 14, 16, 14), Margin = new Thickness(0, 6, 0, 0), BorderThickness = new Thickness(1),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(0x66, color.Color.R, color.Color.G, color.Color.B)), Child = dock,
+        };
+    }
 
-    private Button Ghost(string text, Func<Task> action)
+    private Button Key(string text, string glyph, Func<Task> action, bool primary = false, bool ghost = false)
     {
-        var b = new Button { Style = Res<Style>("GhostButton"), Content = text, Margin = new Thickness(0, 0, 10, 8) };
+        var b = new Button
+        {
+            Style = Res<Style>(primary ? "PrimaryButton" : ghost ? "GhostButton" : "KeyButton"), Margin = new Thickness(0, 0, 10, 8),
+            Content = Chrome.ButtonContent(text, glyph), Height = ghost ? double.NaN : 42,
+        };
         b.Click += async (_, _) => await action();
         return b;
     }
 
     private T Res<T>(string key) => (T)FindResource(key);
-
-    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 }

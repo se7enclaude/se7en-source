@@ -10,6 +10,22 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        Fx.Install();
+
+        // « --capture dossier » : images de chaque écran de l'interface, avec des écrans fictifs (vérification du design)
+        int capture = Array.IndexOf(e.Args, "--capture");
+        if (capture >= 0)
+        {
+            base.OnStartup(e);
+            string dir = capture + 1 < e.Args.Length ? e.Args[capture + 1] : System.IO.Path.Combine(Environment.CurrentDirectory, "captures");
+            _ = Dispatcher.InvokeAsync(async () =>
+            {
+                try { await Capture.Run(dir, real: e.Args.Contains("--real")); }
+                catch (Exception ex) { System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "erreur.txt"), ex.ToString()); Shutdown(1); }
+            });
+            return;
+        }
+
         // Appelé par Seventh OS avant la désinstallation : on retire le lancement avec Windows.
         if (e.Args.Contains("--uninstall-cleanup"))
         {

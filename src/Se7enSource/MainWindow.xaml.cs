@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
@@ -13,12 +14,16 @@ namespace Se7enSource;
 
 public partial class MainWindow : Window
 {
-    private static readonly string SettingsPath =
+    private static readonly string SettingsFile =
         System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Se7enSource", "settings.json");
 
     private readonly Ddc _ddc = new();
-    private readonly Settings _settings = Settings.Load(SettingsPath);
-    private readonly Forms.NotifyIcon _tray;
+    private readonly string? _settingsPath;   // null en mode capture : rien n'est écrit
+    private readonly Settings _settings;
+    private readonly Forms.NotifyIcon? _tray; // null en mode capture
+    private readonly IReadOnlyList<Services.Monitor>? _demo; // mode capture : écrans fictifs, aucun ordre DDC/CI
+    private bool _animateNext = true;         // la prochaine construction entre en glissé (ouverture de la fenêtre)
+    private (string Key, int Input)? _focusTile; // tuile choisie au clavier, retrouvée après chaque reconstruction
     private readonly DispatcherTimer _poll;
     private readonly DispatcherTimer _toastTimer;
     private GlobalHotkeys? _hotkeys;
@@ -41,18 +46,33 @@ public partial class MainWindow : Window
     private DateTime _lastSwitchAt = DateTime.MinValue;
     private bool _openDiagnostic;   // écrans dont on montre aussi les prises vides
 
-    public MainWindow(bool startMinimized, bool diagnostic = false)
+    public MainWindow(bool startMinimized, bool diagnostic = false, IReadOnlyList<Services.Monitor>? demo = null, Settings? demoSettings = null)
     {
         _openDiagnostic = diagnostic;
+        _demo = demo;
+        _settingsPath = demo == null ? SettingsFile : null;
+        _settings = demoSettings ?? Settings.Load(SettingsFile);
         InitializeComponent();
-        AutostartBox.IsChecked = Autostart.IsEnabled;
+        Chrome.Apply(this, caption: 68);
+        var backdrop = Chrome.Backdrop();
+        Grid.SetRowSpan(backdrop, 3);
+        Root.Children.Insert(0, backdrop);
+        BrandHost.Content = Chrome.Brand("SOURCE");
+        DiagnosticButton.Content = Chrome.ButtonContent("Diagnostic", glyph: "\uE9D9");
+        BuildHints();
+        PreviewKeyDown += OnKey;
+        PreviewMouseDown += (_, _) => { if (Keyboard.FocusedElement is FrameworkElement f) Fx.Unlit(f); };
+        AutostartBox.IsChecked = demo == null && Autostart.IsEnabled;
 
-        _tray = new Forms.NotifyIcon { Text = "se7en Source", Icon = LoadTrayIcon(), Visible = true };
-        _tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) ShowFromTray(); };
+        if (demo == null)
+        {
+            _tray = new Forms.NotifyIcon { Text = "se7en Source", Icon = LoadTrayIcon(), Visible = true };
+            _tray.MouseClick += (_, e) => { if (e.Button == Forms.MouseButtons.Left) ShowFromTray(); };
+        }
         RebuildTrayMenu();
 
         _toastTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(6) };
-        _toastTimer.Tick += (_, _) => { _toastTimer.Stop(); ToastText.Visibility = Visibility.Collapsed; };
+        _toastTimer.Tick += (_, _) => { _toastTimer.Stop(); ToastCard.Visibility = Visibility.Collapsed; };
 
         // l'entrée peut aussi changer depuis les boutons de l'écran : on la relit (moins souvent quand la fenêtre est cachée)
         _poll = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
@@ -67,7 +87,7 @@ public partial class MainWindow : Window
 
         SourceInitialized += async (_, _) => await LoadMonitors();
         IsVisibleChanged += (_, _) => _poll.Interval = TimeSpan.FromSeconds(IsVisible ? 3 : 15);
-        _poll.Start();
+        if (demo == null) _poll.Start();
         Closing += OnClosing;
 
         if (startMinimized) new WindowInteropHelper(this).EnsureHandle(); // raccourcis actifs, fenêtre cachée
@@ -83,10 +103,11 @@ public partial class MainWindow : Window
         if (_loading) return;
         _loading = true;
         RefreshButton.IsEnabled = false;
+        UpdateStatus();
         try
         {
             _ddc.SetKnownInputs(KnownInputs());
-            _monitors = await Task.Run(() => _ddc.Refresh(rereadCaps));
+            _monitors = _demo ?? await Task.Run(() => _ddc.Refresh(rereadCaps));
         }
         finally
         {
@@ -156,6 +177,7 @@ public partial class MainWindow : Window
         if (Locked || _watching) { Toast(Wait()); return; }
         MonitorsPanel.Children.Clear();
         MonitorsPanel.Children.Add(LoadingText);
+        _animateNext = true;
         await LoadMonitors(rereadCaps: true);
     }
 
@@ -330,11 +352,11 @@ public partial class MainWindow : Window
     private async Task TryRoundTrip(Services.Monitor m, int input)
     {
         if (m.Current is not int back || !CanStartOperation()) return;
-        var answer = MessageBox.Show(this,
+        bool answer = ConsoleDialog.Ask(this, m.Title, "Essayer l'aller-retour",
             $"{Cap(The(m))} va afficher {Inputs.PortName(input)} pendant 8 secondes, puis revenir tout seul sur " +
-            $"{Inputs.PortName(back)}.\n\nSi rien n'est allumé sur {Inputs.PortName(input)}, il affichera « pas de signal » : c'est normal.\n\nOn essaie ?",
-            "Essayer l'aller-retour", MessageBoxButton.OKCancel, MessageBoxImage.Question);
-        if (answer != MessageBoxResult.OK || !BeginOperation("un essai d'aller-retour")) return;
+            $"{Inputs.PortName(back)}.\n\nSi rien n'est allumé sur {Inputs.PortName(input)}, il affichera « pas de signal » : c'est normal.",
+            "On essaie");
+        if (!answer || !BeginOperation("un essai d'aller-retour")) return;
 
         try
         {
@@ -368,12 +390,11 @@ public partial class MainWindow : Window
     {
         if (m.Current is not int pc || !CanStartOperation()) return;
         var others = m.Inputs.Where(i => i != pc).ToList();
-        var answer = MessageBox.Show(this,
+        bool answer = ConsoleDialog.Ask(this, m.Title, "Détecter les appareils",
             $"{Cap(The(m))} va passer environ 6 secondes sur chaque autre prise ({string.Join(", ", others.Select(Inputs.PortName))}), " +
             $"puis revenir sur {Label(m, pc)}. Il va s'éteindre et se rallumer plusieurs fois : c'est normal.\n\n" +
-            "Allume d'abord la PS5 (ou l'appareil à trouver). On y va ?",
-            "Détecter les appareils branchés", MessageBoxButton.OKCancel, MessageBoxImage.Question);
-        if (answer != MessageBoxResult.OK || !BeginOperation("la détection des appareils")) return;
+            "Allume d'abord la PS5 (ou l'appareil à trouver).");
+        if (!answer || !BeginOperation("la détection des appareils")) return;
 
         var stayed = new Dictionary<int, bool>();
         var unconfirmed = new List<int>(); // l'écran ne répondait plus : on ne sait pas, rien n'est changé pour cette prise
@@ -478,43 +499,119 @@ public partial class MainWindow : Window
     private string Label(Services.Monitor m, int input) =>
         _settings.HasCustomName(m.Key, input) ? $"{_settings.NameOf(m.Key, input)} ({Inputs.PortName(input)})" : Inputs.PortName(input);
 
-    private string? ShortcutOf(Services.Monitor m, int input)
+    private int? SlotOf(Services.Monitor m, int input)
     {
         foreach (var (n, s) in _slots)
-            if (s.Monitor == m.Key && s.Input == input) return $"Ctrl+Alt+Maj+{n}";
+            if (s.Monitor == m.Key && s.Input == input) return n;
         return null;
     }
 
+    private string? ShortcutOf(Services.Monitor m, int input) => SlotOf(m, input) is int n ? $"Ctrl+Alt+Maj+{n}" : null;
+
     private void BuildUi()
     {
+        // la tuile choisie au clavier est retrouvée après la reconstruction (relevé toutes les 3 s, changement d'entrée…)
+        bool hadFocus = MonitorsPanel.IsKeyboardFocusWithin;
+        bool lit = hadFocus && Keyboard.FocusedElement is DependencyObject f && Fx.GetLit(f);
+        bool animate = _animateNext && IsVisible;
+        _animateNext = false;
+        UpdateStatus();
         MonitorsPanel.Children.Clear();
         if (_monitors.Count == 0)
         {
-            MonitorsPanel.Children.Add(Text("Aucun écran trouvé. Vérifie les câbles, puis « Actualiser ».", "BodyText"));
+            MonitorsPanel.Children.Add(Empty("Aucun écran trouvé", "Vérifie les câbles, puis « Actualiser » (F5)."));
             return;
         }
-        foreach (var m in _monitors) MonitorsPanel.Children.Add(MonitorCard(m));
+        Button? refocus = null;
+        int n = 0;
+        foreach (var m in _monitors)
+        {
+            var section = MonitorSection(m, ref refocus);
+            MonitorsPanel.Children.Add(section);
+            if (animate) Fx.Enter(section, 60 * n++);
+        }
+        if (refocus != null && hadFocus)
+        {
+            var target = refocus;
+            target.Loaded += Refocus;
+            void Refocus(object? s, RoutedEventArgs e)
+            {
+                target.Loaded -= Refocus;
+                target.Focus();
+                if (lit) { Fx.SetLit(target, true); Fx.ScaleTo(target, Fx.GetScale(target)); }
+            }
+        }
     }
 
-    private Border MonitorCard(Services.Monitor m)
+    /// <summary>Au premier passage au clavier, la sélection part de l'entrée affichée.</summary>
+    private void FocusFirstTile()
     {
-        var stack = new StackPanel();
-        var head = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(2, 0, 0, 12) };
-        var title = Text(m.Title.ToUpperInvariant(), "LabelText", strong: true);
-        title.FontSize = 13.5;
-        head.Children.Add(title);
-        head.Children.Add(Text($"  ·  {(m.Responds ? m.Name : "ne répond pas")}", "LabelText"));
-        if (m.IsPrimary) head.Children.Add(Chip("principal"));
-        head.Children.Add(Chip($"Windows : écran {m.Number}"));
+        var tiles = Tiles().ToList();
+        var target = tiles.FirstOrDefault(t => t.Tag as string == "on") ?? tiles.FirstOrDefault();
+        target?.Focus();
+    }
+
+    private IEnumerable<Button> Tiles() =>
+        MonitorsPanel.Children.OfType<FrameworkElement>()
+            .SelectMany(s => FindAll<Button>(s)).Where(b => b.Style == Res<Style>("TileButton"));
+
+    private static IEnumerable<T> FindAll<T>(DependencyObject root) where T : DependencyObject
+    {
+        foreach (var child in LogicalTreeHelper.GetChildren(root).OfType<DependencyObject>())
+        {
+            if (child is T t) yield return t;
+            foreach (var x in FindAll<T>(child)) yield return x;
+        }
+    }
+
+    private FrameworkElement Empty(string title, string body)
+    {
+        var p = new StackPanel { Margin = new Thickness(2, 30, 0, 0) };
+        p.Children.Add(new TextBlock { Text = title.ToUpperInvariant(), Style = Res<Style>("TitleText"), FontSize = 30, HorizontalAlignment = HorizontalAlignment.Left });
+        p.Children.Add(new TextBlock { Text = body, Style = Res<Style>("BodyText"), Margin = new Thickness(0, 8, 0, 0) });
+        return p;
+    }
+
+    private FrameworkElement MonitorSection(Services.Monitor m, ref Button? refocus)
+    {
+        var stack = new StackPanel { Margin = new Thickness(0, 10, 0, 18) };
+
+        // en-tête : trait de couleur + position, puis le titre de l'écran et ses puces
+        var kicker = new StackPanel { Orientation = Orientation.Horizontal };
+        kicker.Children.Add(new Border
+        {
+            Width = 22, Height = 2, CornerRadius = new CornerRadius(1), Margin = new Thickness(0, 0, 10, 0),
+            Background = m.Responds ? Res<Brush>("AccBrush") : Res<Brush>("DangerBrush"),
+            Effect = m.Responds ? Res<System.Windows.Media.Effects.Effect>("AccGlowSmall") : null,
+        });
+        kicker.Children.Add(new TextBlock
+        {
+            Text = Fx.Spaced(m.Responds ? $"{m.Name} · Windows : écran {m.Number}" : $"Windows : écran {m.Number}"), Style = Res<Style>("KickerText"),
+        });
+        stack.Children.Add(kicker);
+
+        var head = new WrapPanel { Margin = new Thickness(0, 6, 0, 14) };
+        head.Children.Add(new TextBlock
+        {
+            Text = m.Title.ToUpperInvariant(), Style = Res<Style>("TitleText"), FontSize = 34, Margin = new Thickness(0, 0, 14, 0),
+        });
+        if (m.IsPrimary) head.Children.Add(WithMargin(Chrome.Chip("principal"), 0, 0, 8, 0));
+        head.Children.Add(m.Responds
+            ? WithMargin(Chrome.Chip("prêt", Res<Brush>("OkBrush")), 0, 0, 8, 0)
+            : WithMargin(Chrome.Chip("ne répond pas", Res<Brush>("DangerBrush")), 0, 0, 8, 0));
         stack.Children.Add(head);
 
         if (!m.Responds)
         {
-            stack.Children.Add(Text(
-                "Cet écran ne répond pas aux ordres du PC. Ouvre son menu (bouton sous ou derrière l'écran), cherche " +
-                "« DDC/CI » (souvent dans Réglages, Système ou Autres) et mets-le sur « Oui », puis clique sur « Actualiser ». " +
-                "Un adaptateur ou un dock USB-C peut aussi bloquer ces ordres.", "BodyText"));
-            return new Border { Style = Res<Style>("Panel"), Margin = new Thickness(0, 0, 0, 14), Child = stack, Opacity = 0.85 };
+            var card = new Border
+            {
+                Style = Res<Style>("Panel"),
+                Child = Text("Cet écran ne répond pas aux ordres du PC. Ouvre son menu (bouton sous ou derrière l'écran), cherche " +
+                             "« DDC/CI » (souvent dans Réglages, Système ou Autres) et mets-le sur « Oui », puis « Actualiser » (F5). " +
+                             "Un adaptateur ou un dock USB-C peut aussi bloquer ces ordres.", "BodyText"),
+            };
+            stack.Children.Add(card);
+            return stack;
         }
 
         // l'écran annonce toutes ses prises, branchées ou non : après une détection, les prises vides sont rangées
@@ -526,22 +623,30 @@ public partial class MainWindow : Window
         {
             var hint = Text("L'écran ne dit pas où sont branchés tes appareils : il annonce toutes ses prises. Le plus simple : " +
                             "affiche une fois ta PS5 avec les boutons de l'écran, l'appli retient sa prise toute seule (au bout de " +
-                            "10 secondes). Ou allume-la et clique sur « Détecter les appareils branchés ». Toujours rien ? Bouton « Diagnostic » en haut.", "BodyText");
+                            "10 secondes). Ou allume-la et « Détecter les appareils branchés ». Toujours rien ? « Diagnostic » en haut.", "BodyText");
             hint.FontSize = 13;
-            hint.Margin = new Thickness(2, 0, 0, 12);
+            hint.MaxWidth = 720;
+            hint.HorizontalAlignment = HorizontalAlignment.Left;
+            hint.Margin = new Thickness(0, 0, 0, 16);
             stack.Children.Add(hint);
         }
 
-        var tiles = new WrapPanel();
-        foreach (int input in m.Inputs.Where(Shown)) tiles.Children.Add(Tile(m, input));
+        var tiles = new WrapPanel { Margin = new Thickness(-2, 0, 0, 0) };
+        foreach (int input in m.Inputs.Where(Shown))
+        {
+            var tile = Tile(m, input);
+            tiles.Children.Add(tile);
+            if (_focusTile == (m.Key, input)) refocus = tile;
+        }
         stack.Children.Add(tiles);
 
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 0, 0) };
+        var row = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
         if (m.Inputs.Count > 1)
         {
             var detect = new Button
             {
-                Style = Res<Style>("GhostButton"), Content = "Détecter les appareils branchés", IsEnabled = !Locked && !_watching,
+                Style = Res<Style>("KeyButton"), Height = 40, Padding = new Thickness(16, 0, 16, 0), Margin = new Thickness(0, 0, 10, 6),
+                Content = Chrome.ButtonContent("Détecter les appareils branchés", glyph: "\uE721"), IsEnabled = !Locked && !_watching,
                 ToolTip = "L'écran passe quelques secondes sur chaque prise : il reste là où un appareil allumé envoie une image",
             };
             detect.Click += (_, _) => _ = DetectDevices(m);
@@ -552,50 +657,76 @@ public partial class MainWindow : Window
             int hidden = m.Inputs.Count(i => _settings.SignalOf(m.Key, i) == Signal.Absent && m.Current != i && !_settings.HasCustomName(m.Key, i));
             var toggle = new Button
             {
-                Style = Res<Style>("GhostButton"), Margin = new Thickness(8, 0, 0, 0),
+                Style = Res<Style>("GhostButton"), Margin = new Thickness(0, 0, 0, 6),
                 Content = _showAll.Contains(m.Key) ? "Masquer les prises vides" : $"Afficher les prises vides ({hidden})",
             };
             toggle.Click += (_, _) => { if (!_showAll.Remove(m.Key)) _showAll.Add(m.Key); BuildUi(); };
             row.Children.Add(toggle);
         }
-        stack.Children.Add(row);
-        return new Border { Style = Res<Style>("Panel"), Margin = new Thickness(0, 0, 0, 14), Child = stack };
+        if (row.Children.Count > 0) stack.Children.Add(row);
+        return stack;
+    }
+
+    private static T WithMargin<T>(T e, double l, double t, double r, double b) where T : FrameworkElement
+    {
+        e.Margin = new Thickness(l, t, r, b);
+        return e;
     }
 
     private Button Tile(Services.Monitor m, int input)
     {
         bool on = m.Current == input;
-        var fg = on ? Res<Brush>("TextInverseBrush") : Res<Brush>("TextStrongBrush");
-        var dim = on ? new SolidColorBrush(Color.FromArgb(0xA0, 0, 0, 0)) : Res<Brush>("TextTertiaryBrush");
+        bool named = _settings.HasCustomName(m.Key, input);
+        var signal = _settings.SignalOf(m.Key, input);
 
         var grid = new Grid();
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
+        // liseré sur le côté, comme les cartouches : couleur de l'appli si affichée, vert si un appareil y est vu
+        var stripe = new Border
+        {
+            Width = 3, CornerRadius = new CornerRadius(0, 3, 3, 0), HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new Thickness(-19, 14, 0, 14), Background = on ? Res<Brush>("AccBrush") : signal == Signal.Present ? Res<Brush>("OkBrush") : Res<Brush>("LedOffBrush"),
+            Effect = on ? Res<System.Windows.Media.Effects.Effect>("AccGlowSmall") : null,
+        };
+        Grid.SetRowSpan(stripe, 3);
+        grid.Children.Add(stripe);
+
         // haut : prise + état
         var top = new DockPanel();
-        var signal = _settings.SignalOf(m.Key, input);
-        var state = Text(on ? "AFFICHÉ" : signal switch { Signal.Present => "BRANCHÉ", Signal.Absent => "RIEN", _ => "" }, "MonoText");
-        state.ToolTip = signal switch
+        string state = on ? "AFFICHÉ" : signal switch { Signal.Present => "BRANCHÉ", Signal.Absent => "RIEN", _ => "" };
+        if (state != "")
         {
-            Signal.Present => "Un appareil allumé envoie une image sur cette prise (vu à la dernière détection)",
-            Signal.Absent => "Rien d'allumé sur cette prise à la dernière détection",
-            _ => null,
-        };
-        state.Foreground = !on && signal == Signal.Present ? Res<Brush>("GreenBrush") : dim;
-        DockPanel.SetDock(state, Dock.Right);
-        top.Children.Add(state);
+            var chip = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var ledBrush = on ? Res<Brush>("AccBrush") : signal == Signal.Present ? Res<Brush>("OkBrush") : Res<Brush>("LedOffBrush");
+            chip.Children.Add(Chrome.Led(ledBrush, 7, glow: on || signal == Signal.Present, margin: new Thickness(0, 0, 7, 0)));
+            chip.Children.Add(new TextBlock
+            {
+                Text = Fx.Spaced(state), Style = Res<Style>("KickerText"), FontSize = 10,
+                Foreground = on ? Res<Brush>("AccBrush") : signal == Signal.Present ? Res<Brush>("OkBrush") : Res<Brush>("Text3Brush"),
+            });
+            chip.ToolTip = signal switch
+            {
+                Signal.Present when !on => "Un appareil allumé envoie une image sur cette prise (vu à la dernière détection)",
+                Signal.Absent when !on => "Rien d'allumé sur cette prise à la dernière détection",
+                _ => on ? "Entrée affichée en ce moment" : null,
+            };
+            DockPanel.SetDock(chip, Dock.Right);
+            top.Children.Add(chip);
+        }
         var port = new StackPanel { Orientation = Orientation.Horizontal };
         port.Children.Add(new TextBlock
         {
-            Text = Inputs.PortKind(input) switch { "hdmi" => "", "dp" => "", "usbc" => "", _ => "" },
-            FontFamily = Res<FontFamily>("FontIcons"), FontSize = 13, Foreground = dim, VerticalAlignment = VerticalAlignment.Center,
+            Text = Inputs.PortKind(input) switch { "hdmi" => "\uE7F4", "dp" => "\uE7F8", "usbc" => "\uE88E", _ => "\uE8B7" },
+            FontFamily = Res<FontFamily>("FontIcons"), FontSize = 12, Foreground = Res<Brush>("Text3Brush"), VerticalAlignment = VerticalAlignment.Center,
         });
-        var portName = Text(_settings.HasCustomName(m.Key, input) ? Inputs.PortName(input) : "Entrée sans nom", "MonoText");
-        portName.Foreground = dim;
-        portName.Margin = new Thickness(7, 0, 0, 0);
-        port.Children.Add(portName);
+        port.Children.Add(new TextBlock
+        {
+            Text = Fx.Spaced(named ? Inputs.PortName(input) : "Entrée sans nom"), Style = Res<Style>("KickerText"), FontSize = 10,
+            Margin = new Thickness(8, 0, 0, 0),
+        });
         top.Children.Add(port);
         grid.Children.Add(top);
 
@@ -603,10 +734,10 @@ public partial class MainWindow : Window
         FrameworkElement name;
         if (_renaming == (m.Key, input))
         {
-            var box = new TextBox { Style = Res<Style>("NameBox"), Text = _settings.HasCustomName(m.Key, input) ? _settings.NameOf(m.Key, input) : "" };
+            var box = new TextBox { Style = Res<Style>("NameBox"), Text = named ? _settings.NameOf(m.Key, input) : "" };
             box.KeyDown += (_, e) =>
             {
-                if (e.Key == Key.Enter) { FinishRename(m, input, box.Text); e.Handled = true; }
+                if (e.Key == Key.Enter) { _focusTile = (m.Key, input); FinishRename(m, input, box.Text); e.Handled = true; }
                 else if (e.Key == Key.Escape) { _renaming = null; BuildUi(); e.Handled = true; }
             };
             box.LostKeyboardFocus += (_, _) => { if (_renaming == (m.Key, input)) FinishRename(m, input, box.Text); };
@@ -615,41 +746,58 @@ public partial class MainWindow : Window
         }
         else
         {
-            var tb = Text(_settings.NameOf(m.Key, input), "TitleText");
-            tb.FontFamily = Res<FontFamily>("FontSemi");
-            tb.FontSize = 22;
-            tb.Foreground = fg;
-            if (!_settings.HasCustomName(m.Key, input)) tb.Opacity = on ? 0.8 : 0.7;
-            tb.TextTrimming = TextTrimming.CharacterEllipsis;
-            name = tb;
+            name = new TextBlock
+            {
+                Text = _settings.NameOf(m.Key, input).ToUpperInvariant(), Style = Res<Style>("TitleText"), FontSize = 32,
+                Foreground = Res<Brush>("TextBrush"), Opacity = named ? 1 : 0.62, TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
         }
-        name.Margin = new Thickness(0, 12, 0, 12);
+        name.Margin = new Thickness(0, 8, 0, 8);
         Grid.SetRow(name, 1);
         grid.Children.Add(name);
 
-        // bas : raccourci, renommer, essayer
+        // bas : raccourci en keycaps, renommer, essayer
         var bottom = new DockPanel();
         var actions = new StackPanel { Orientation = Orientation.Horizontal };
-        actions.Children.Add(MiniButton("", "Donner un nom (ex. PS5, PC)", fg, () => { _renaming = (m.Key, input); BuildUi(); }));
+        actions.Children.Add(MiniButton("\uE70F", "Donner un nom, ex. PS5, PC (F2)", () => StartRename(m, input)));
         if (!on)
-            actions.Children.Add(MiniButton("", "Essayer : passer dessus 8 secondes puis revenir tout seul", fg, () => _ = TryRoundTrip(m, input)));
+            actions.Children.Add(MiniButton("\uE895", "Essayer : passer dessus 8 secondes puis revenir tout seul (T)", () => _ = TryRoundTrip(m, input)));
         DockPanel.SetDock(actions, Dock.Right);
         bottom.Children.Add(actions);
-        var sc = Text(ShortcutOf(m, input) ?? "", "MonoText");
-        sc.Foreground = dim;
-        sc.VerticalAlignment = VerticalAlignment.Center;
-        bottom.Children.Add(sc);
+        var shortcut = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        if (SlotOf(m, input) is int slot)
+        {
+            shortcut.Children.Add(new TextBlock { Text = "Ctrl Alt Maj", Style = Res<Style>("LabelText"), FontSize = 11, Margin = new Thickness(0, 0, 7, 0) });
+            shortcut.Children.Add(Chrome.Keycap(slot.ToString()));
+            shortcut.ToolTip = $"Ctrl+Alt+Maj+{slot} : passer sur cette entrée, de n'importe où";
+        }
+        bottom.Children.Add(shortcut);
         Grid.SetRow(bottom, 2);
         grid.Children.Add(bottom);
 
         var b = new Button
         {
-            Style = Res<Style>("TileButton"), Tag = on ? "on" : null, Content = grid, Width = 236, Height = 132,
-            Margin = new Thickness(0, 0, 12, 12), Foreground = fg,
-            ToolTip = on ? "Entrée affichée en ce moment" : $"Passer {The(m)} sur {Inputs.PortName(input)}",
+            Style = Res<Style>("TileButton"), Tag = on ? "on" : null, Content = grid, Width = 228, Height = 148,
+            Margin = new Thickness(6, 6, 12, 16),
+            ToolTip = on ? "Entrée affichée en ce moment" : $"Passer {The(m)} sur {Inputs.PortName(input)} (Entrée)",
         };
-        b.Click += (_, _) => { if (_renaming == null) SwitchTo(m, input); };
+        b.Click += (_, _) => { if (_renaming == null) { _focusTile = (m.Key, input); SwitchTo(m, input); } };
+        b.GotKeyboardFocus += (_, _) => _focusTile = (m.Key, input);
+        b.KeyDown += (_, e) =>
+        {
+            if (_renaming != null) return;
+            if (e.Key == Key.F2) { StartRename(m, input); e.Handled = true; }
+            else if (e.Key == Key.T && !on) { _ = TryRoundTrip(m, input); e.Handled = true; }
+        };
         return b;
+    }
+
+    private void StartRename(Services.Monitor m, int input)
+    {
+        _renaming = (m.Key, input);
+        _focusTile = (m.Key, input);
+        BuildUi();
     }
 
     private void FinishRename(Services.Monitor m, int input, string text)
@@ -661,47 +809,114 @@ public partial class MainWindow : Window
         RebuildTrayMenu();
     }
 
-    private Button MiniButton(string glyph, string tip, Brush fg, Action action)
+    private Button MiniButton(string glyph, string tip, Action action)
     {
-        var b = new Button
-        {
-            Style = Res<Style>("GhostButton"), Padding = new Thickness(0), Width = 28, Height = 28, Margin = new Thickness(4, 0, 0, 0),
-            Content = new TextBlock { Text = glyph, FontFamily = Res<FontFamily>("FontIcons"), FontSize = 12, Foreground = fg },
-            ToolTip = tip,
-        };
+        var b = new Button { Style = Res<Style>("SquareButton"), Content = glyph, Margin = new Thickness(6, 0, 0, 0), ToolTip = tip };
         b.Click += (_, e) => { e.Handled = true; action(); };
         return b;
     }
 
-    private Border Chip(string text) => new()
-    {
-        Background = Res<Brush>("RaisedBrush"), CornerRadius = new CornerRadius(6), Padding = new Thickness(7, 1, 7, 2),
-        Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center,
-        Child = Text(text, "MonoText"),
-    };
-
-    private TextBlock Text(string text, string style, bool strong = false)
-    {
-        var t = new TextBlock { Text = text, Style = Res<Style>(style) };
-        if (strong) t.Foreground = Res<Brush>("TextPrimaryBrush");
-        return t;
-    }
+    private TextBlock Text(string text, string style) => new() { Text = Chrome.Fr(text), Style = Res<Style>(style) };
 
     private T Res<T>(string key) => (T)FindResource(key);
 
+    /// <summary>Le voyant d'état de la barre : vert prêt, orange qui clignote pendant une opération, rouge sans écran.</summary>
+    private void UpdateStatus()
+    {
+        string text;
+        string led;
+        bool busy = true;
+        if (_loading) { text = "Recherche des écrans…"; led = "WarnBrush"; }
+        else if (_switching) { text = "Changement d'entrée…"; led = "WarnBrush"; }
+        else if (_operation != null) { text = Cap(_operation.Replace("un ", "").Replace("la ", "").Replace("le ", "")) + "…"; led = "WarnBrush"; }
+        else if (_watching) { text = "Test du diagnostic…"; led = "WarnBrush"; }
+        else
+        {
+            busy = false;
+            int ready = _monitors.Count(x => x.Responds);
+            text = ready == 0 ? "Aucun écran prêt" : ready == 1 ? "1 écran prêt" : $"{ready} écrans prêts";
+            led = ready == 0 ? "DangerBrush" : "OkBrush";
+        }
+        StatusText.Text = text;
+        var brush = Res<SolidColorBrush>(led);
+        StatusLed.Fill = brush;
+        StatusLed.Effect = new System.Windows.Media.Effects.DropShadowEffect { Color = brush.Color, BlurRadius = 8, ShadowDepth = 0, Opacity = 0.9 };
+        Fx.Blink(StatusLed, busy);
+    }
+
+    private void BuildHints()
+    {
+        HintsPanel.Children.Clear();
+        HintsPanel.Children.Add(Chrome.Hint("Revenir à l'entrée d'avant", "Ctrl", "Alt", "Maj", "0"));
+        HintsPanel.Children.Add(Chrome.Hint("Choisir", "←", "→"));
+        HintsPanel.Children.Add(Chrome.Hint("Passer dessus", "Entrée"));
+        HintsPanel.Children.Add(Chrome.Hint("Nommer", "F2"));
+        HintsPanel.Children.Add(Chrome.Hint("Essayer", "T"));
+        HintsPanel.Children.Add(Chrome.Hint("Fermer", "Échap"));
+    }
+
+    private void OnKey(object sender, KeyEventArgs e)
+    {
+        if (_renaming != null || e.OriginalSource is TextBox) return;
+        switch (e.Key)
+        {
+            case Key.F1: OnDiagnostic(this, new RoutedEventArgs()); e.Handled = true; break;
+            case Key.F3: OnIdentify(this, new RoutedEventArgs()); e.Handled = true; break;
+            case Key.F5: OnRefresh(this, new RoutedEventArgs()); e.Handled = true; break;
+            case Key.Escape: Close(); e.Handled = true; break;
+            case Key.Left or Key.Right or Key.Up or Key.Down when !MonitorsPanel.IsKeyboardFocusWithin && Keyboard.FocusedElement is not ButtonBase:
+                FocusFirstTile();
+                if (Keyboard.FocusedElement is FrameworkElement fe) { Fx.SetLit(fe, true); Fx.ScaleTo(fe, Fx.GetScale(fe), Fx.Spring); }
+                e.Handled = true;
+                break;
+        }
+    }
+
     private void Toast(string message, int seconds = 6)
     {
-        ToastText.Text = message;
-        ToastText.Visibility = Visibility.Visible;
+        ToastText.Text = Chrome.Fr(message);
+        bool wasHidden = ToastCard.Visibility != Visibility.Visible;
+        ToastCard.Visibility = Visibility.Visible;
+        if (wasHidden) Fx.Enter(ToastCard, 0, 18);
         _toastTimer.Stop();
         _toastTimer.Interval = TimeSpan.FromSeconds(seconds);
         _toastTimer.Start();
-        if (!IsVisible) _tray.ShowBalloonTip(2500, "se7en Source", message, Forms.ToolTipIcon.None);
+        if (!IsVisible) _tray?.ShowBalloonTip(2500, "se7en Source", message, Forms.ToolTipIcon.None);
     }
 
     private void Save()
     {
-        try { _settings.Save(SettingsPath); } catch (Exception) { }
+        if (_settingsPath == null) return;
+        try { _settings.Save(_settingsPath); } catch (Exception) { }
+    }
+
+    // ---------------------------------------------------------------- mode capture (images de l'interface)
+
+    internal IEnumerable<Button> CaptureTiles() => Tiles();
+
+    internal void CaptureState(string state)
+    {
+        var m = _monitors.FirstOrDefault(x => x.Responds);
+        switch (state)
+        {
+            case "focus":
+                if (Tiles().Skip(1).FirstOrDefault() is Button t) { Fx.SetLit(t, true); Fx.ScaleTo(t, Fx.GetScale(t)); }
+                break;
+            case "rename" when m != null:
+                StartRename(m, m.Inputs.Last(i => _settings.SignalOf(m.Key, i) != Signal.Absent));
+                break;
+            case "busy":
+                _renaming = null;
+                _operation = "la détection des appareils";
+                BuildUi();
+                Toast("Détection 1/2 : HDMI 1…", 60);
+                break;
+            case "idle":
+                _operation = null;
+                BuildUi();
+                Toast("Appareil trouvé sur l'écran de gauche : il envoie une image sur la prise « HDMI 1 ». Clique sur son crayon pour lui donner un nom (ex. PS5).", 60);
+                break;
+        }
     }
 
     // ---------------------------------------------------------------- raccourcis
@@ -709,7 +924,6 @@ public partial class MainWindow : Window
     private void RegisterHotkeys()
     {
         _hotkeys?.Dispose();
-        _hotkeys = new GlobalHotkeys(new WindowInteropHelper(this).Handle);
         _slots.Clear();
         // numéros gardés dans les réglages, par écran et par entrée : un écran muet ne décale pas ceux des autres
         var available = _monitors.Where(x => x.Responds).SelectMany(m => m.Inputs.Select(i => (m.Key, i))).ToList();
@@ -717,6 +931,8 @@ public partial class MainWindow : Window
         foreach (var (n, slot) in _settings.Slots)
             if (available.Contains((slot.Monitor, slot.Input))) _slots[n] = (slot.Monitor, slot.Input);
 
+        if (_demo != null) return; // mode capture : les numéros s'affichent, aucun raccourci n'est pris à Windows
+        _hotkeys = new GlobalHotkeys(new WindowInteropHelper(this).Handle);
         var failed = new List<string>();
         foreach (var (n, (key, input)) in _slots.OrderBy(s => s.Key))
             if (!_hotkeys.Register(Key.D0 + n, () => SwitchToSlot(key, input))) failed.Add($"Ctrl+Alt+Maj+{n}");
@@ -757,6 +973,8 @@ public partial class MainWindow : Window
         menu.Items.Add("Ouvrir se7en Source", null, (_, _) => ShowFromTray());
         menu.Items.Add(new Forms.ToolStripSeparator());
         menu.Items.Add("Quitter", null, (_, _) => ExitApp());
+        if (_tray == null) { menu.Dispose(); return; }
+        menu.Renderer = new TrayRenderer();
         var old = _tray.ContextMenuStrip;
         _tray.ContextMenuStrip = menu;
         old?.Dispose();
@@ -770,7 +988,9 @@ public partial class MainWindow : Window
 
     public void ShowFromTray()
     {
+        bool wasHidden = !IsVisible;
         Show();
+        if (wasHidden) { _animateNext = true; BuildUi(); }
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
         _ = PollCurrent();
@@ -796,7 +1016,7 @@ public partial class MainWindow : Window
         if (!_trayHintShown)
         {
             _trayHintShown = true;
-            _tray.ShowBalloonTip(3000, "se7en Source", "Toujours là, près de l'horloge : Ctrl+Alt+Maj+1, 2… changent l'entrée.", Forms.ToolTipIcon.None);
+            _tray?.ShowBalloonTip(3000, "se7en Source", "Toujours là, près de l'horloge : Ctrl+Alt+Maj+1, 2… changent l'entrée.", Forms.ToolTipIcon.None);
         }
     }
 
@@ -807,8 +1027,11 @@ public partial class MainWindow : Window
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
         Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _hotkeys?.Dispose();
-        _tray.Visible = false;
-        _tray.Dispose();
+        if (_tray != null)
+        {
+            _tray.Visible = false;
+            _tray.Dispose();
+        }
         _ddc.Dispose();
         Application.Current.Shutdown();
     }

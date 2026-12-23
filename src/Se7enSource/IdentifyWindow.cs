@@ -25,24 +25,28 @@ public sealed class IdentifyWindow : Window
         IsHitTestVisible = false;
 
         var stack = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        var led = Chrome.Led(Chrome.Res<Brush>("AccBrush"), 12, glow: true);
+        led.HorizontalAlignment = HorizontalAlignment.Center;
+        stack.Children.Add(led);
         stack.Children.Add(new TextBlock
         {
-            Text = title.ToUpperInvariant(), FontFamily = (FontFamily)Application.Current.FindResource("FontDisplay"), FontSize = 54,
-            Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center,
+            Text = title.ToUpperInvariant(), FontFamily = Chrome.Res<FontFamily>("FontDisplay"), FontSize = 76,
+            Foreground = Chrome.Res<Brush>("TextBrush"), HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 18, 0, 0),
         });
         stack.Children.Add(new TextBlock
         {
-            Text = detail, FontFamily = (FontFamily)Application.Current.FindResource("FontSans"), FontSize = 24,
-            Foreground = new SolidColorBrush(Color.FromRgb(0xA9, 0xAB, 0xB4)), HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 14, 0, 0),
+            Text = detail, FontFamily = Chrome.Res<FontFamily>("FontBold"), FontSize = 22,
+            Foreground = Chrome.Res<Brush>("Text2Brush"), HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 12, 0, 0),
         });
-        Content = new Border
+        var card = new Border
         {
-            Background = new SolidColorBrush(Color.FromArgb(0xE6, 0x0F, 0x0F, 0x12)), CornerRadius = new CornerRadius(28),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(0x47, 0xFF, 0xFF, 0xFF)), BorderThickness = new Thickness(1),
-            Padding = new Thickness(56, 40, 56, 40), Child = stack,
+            Background = Chrome.Res<Brush>("CartBrush"), CornerRadius = new CornerRadius(30),
+            BorderBrush = Chrome.Res<Brush>("AccLineBrush"), BorderThickness = new Thickness(2),
+            Padding = new Thickness(64, 40, 64, 44), Child = stack, Effect = Chrome.Res<System.Windows.Media.Effects.Effect>("AccGlow"),
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
         };
+        Content = card;
+        Loaded += (_, _) => Fx.Pop(card, 0.92);
 
         SourceInitialized += (_, _) =>
         {
